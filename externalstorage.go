@@ -38,6 +38,7 @@ package temporal
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -98,13 +99,24 @@ func ExternalConfigS3Factory(ctx context.Context, cfg *S3Config) ExternalConfigF
 			return nil, err
 		}
 
+		client := s3.NewFromConfig(c, func(o *s3.Options) {
+			if cfg.Endpoint != "" {
+				o.BaseEndpoint = aws.String(cfg.Endpoint)
+			}
+			o.UsePathStyle = cfg.UsePathStyle
+		})
+
+		validationCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+
+		if _, err := client.HeadBucket(validationCtx, &s3.HeadBucketInput{
+			Bucket: aws.String(cfg.Bucket),
+		}); err != nil {
+			return nil, fmt.Errorf("validate external storage bucket %q: %w", cfg.Bucket, err)
+		}
+
 		opts := s3driver.Options{
-			Client: awssdkv2.NewClient(s3.NewFromConfig(c, func(o *s3.Options) {
-				if cfg.Endpoint != "" {
-					o.BaseEndpoint = aws.String(cfg.Endpoint)
-				}
-				o.UsePathStyle = cfg.UsePathStyle
-			})),
+			Client:         awssdkv2.NewClient(client),
 			Bucket:         s3driver.StaticBucket(cfg.Bucket),
 			MaxPayloadSize: cfg.MaxPayloadSize, // Defaults to 50MiB
 		}
