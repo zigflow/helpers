@@ -58,15 +58,14 @@ const (
 	unresolvableEndpoint = "http://" + unresolvableHost
 )
 
-// storeTimeout bounds a Store call so that a test asserting on a failed request
-// cannot hang if the machine's DNS resolver is a black hole. The URL is still
-// named in the error when the deadline is what stops the request.
+// storeTimeout bounds payload uploads independently of factory validation.
 const storeTimeout = 15 * time.Second
 
 // isolateAWSEnv stops the AWS SDK picking up any real configuration belonging to
 // the machine running the tests: no shared config or credentials files, no
 // ambient credentials, region or endpoint, and no calls out to the EC2 instance
-// metadata service. Tests using this must not call t.Parallel.
+// metadata service. It supplies dummy credentials and a local S3 endpoint for
+// factory validation. Tests using this must not call t.Parallel.
 func isolateAWSEnv(t *testing.T) {
 	t.Helper()
 
@@ -89,12 +88,14 @@ func isolateAWSEnv(t *testing.T) {
 	t.Setenv("AWS_CONFIG_FILE", filepath.Join(dir, "config"))
 	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
 	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_ACCESS_KEY_ID", "environment-access-key")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "environment-secret-key")
+	t.Setenv("AWS_ENDPOINT_URL_S3", newFakeS3(t).URL)
 }
 
 // fakeS3 stands in for S3 on the loopback interface. It records every request it
-// receives and answers with the least the driver needs to get through a store: a
-// HEAD reports the object as absent so the driver follows it with a PUT, which is
-// accepted.
+// receives. Bucket HEAD requests succeed for factory validation; object HEAD
+// requests report missing objects so the driver follows them with a successful PUT.
 type fakeS3 struct {
 	*httptest.Server
 
@@ -111,7 +112,9 @@ func newFakeS3(t *testing.T) *fakeS3 {
 		f.requests = append(f.requests, r.Clone(context.Background()))
 		f.mu.Unlock()
 
-		if r.Method == http.MethodHead {
+		if r.Method == http.MethodHead &&
+			r.URL.Path != "/"+testBucket &&
+			r.URL.Path != "/"+testBucket+"/" {
 			w.WriteHeader(http.StatusNotFound)
 
 			return
@@ -164,9 +167,7 @@ func mustCallFactory(t *testing.T, cfg *S3Config) converter.StorageDriver {
 	return drivers[0]
 }
 
-// storePayload has the driver store a payload of the given size. Storing is the
-// only thing that makes the driver use the S3 client the factory built, so every
-// assertion about that client is made through this call.
+// storePayload exercises payload uploads after the factory validates the bucket.
 func storePayload(t *testing.T, driver converter.StorageDriver, size int) error {
 	t.Helper()
 
@@ -346,8 +347,8 @@ func TestExternalConfigS3FactoryDriverName(t *testing.T) {
 
 func TestExternalConfigS3FactoryMaxPayloadSize(t *testing.T) {
 	// A limit small enough that the payloads below sit either side of it. The
-	// driver checks the size before it touches S3, so the tests that expect a
-	// rejection need no server.
+	// driver rejects oversized payloads before uploading them. Factory creation
+	// still validates the bucket against the local server.
 	const maxPayloadSize = 1024
 
 	t.Run("the configured maximum is passed through to the driver", func(t *testing.T) {
@@ -356,7 +357,6 @@ func TestExternalConfigS3FactoryMaxPayloadSize(t *testing.T) {
 		driver := mustCallFactory(t, &S3Config{
 			Bucket:         testBucket,
 			Region:         testRegion,
-			Endpoint:       unresolvableEndpoint,
 			MaxPayloadSize: maxPayloadSize,
 		})
 
@@ -439,7 +439,7 @@ func TestExternalConfigS3FactoryUsePathStyle(t *testing.T) {
 		{
 			name:         "path style puts the bucket in the path",
 			usePathStyle: true,
-			expected:     unresolvableEndpoint + "/" + testBucket + "/",
+			expected:     unresolvableEndpoint + "/" + testBucket,
 			unexpected:   testBucket + "." + unresolvableHost,
 		},
 		{
@@ -457,8 +457,9 @@ func TestExternalConfigS3FactoryUsePathStyle(t *testing.T) {
 			cfg := credentialsConfig(unresolvableEndpoint)
 			cfg.UsePathStyle = test.usePathStyle
 
-			err := storePayload(t, mustCallFactory(t, cfg), 128)
+			drivers, err := callFactory(t, cfg)
 
+			assert.Nil(t, drivers)
 			require.Error(t, err, "a request to an unresolvable endpoint must fail")
 			assert.ErrorContains(t, err, test.expected)
 			assert.NotContains(t, err.Error(), test.unexpected)
@@ -498,6 +499,44 @@ func TestExternalConfigS3FactoryRegion(t *testing.T) {
 			auth := server.firstRequest(t).Header.Get("Authorization")
 
 			assert.Contains(t, auth, "/"+test.region+"/s3/aws4_request")
+		})
+	}
+}
+
+func TestExternalConfigS3FactoryBucketValidation(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+	}{
+		{name: "accessible bucket", status: http.StatusOK},
+		{name: "access denied", status: http.StatusForbidden},
+		{name: "missing bucket", status: http.StatusNotFound},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			isolateAWSEnv(t)
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodHead, r.Method)
+				assert.Equal(t, "/"+testBucket, r.URL.Path)
+				w.WriteHeader(test.status)
+			}))
+			t.Cleanup(server.Close)
+
+			drivers, err := callFactory(t, credentialsConfig(server.URL))
+
+			if test.status == http.StatusOK {
+				require.NoError(t, err)
+				require.Len(t, drivers, 1)
+
+				return
+			}
+
+			require.Error(t, err)
+			assert.Nil(t, drivers)
+			assert.ErrorContains(t, err, fmt.Sprintf("validate external storage bucket %q", testBucket))
+			assert.ErrorContains(t, err, fmt.Sprintf("StatusCode: %d", test.status))
 		})
 	}
 }
