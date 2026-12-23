@@ -669,7 +669,7 @@ func TestWithTLS(t *testing.T) {
 			true,
 			WithTLSServerName("temporal.example.com"),
 			func(c *tls.Config) error {
-				c.InsecureSkipVerify = true
+				c.MinVersion = tls.VersionTLS13
 
 				return nil
 			},
@@ -677,7 +677,7 @@ func TestWithTLS(t *testing.T) {
 
 		require.NotNil(t, o.ConnectionOptions.TLS)
 		assert.Equal(t, "temporal.example.com", o.ConnectionOptions.TLS.ServerName)
-		assert.True(t, o.ConnectionOptions.TLS.InsecureSkipVerify)
+		assert.Equal(t, uint16(tls.VersionTLS13), o.ConnectionOptions.TLS.MinVersion)
 	})
 
 	t.Run("wraps errors from the nested tls options", func(t *testing.T) {
