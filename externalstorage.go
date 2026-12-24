@@ -18,36 +18,50 @@ package temporal
 
 // This file contains the external storage helpers, which keep payloads too
 // large to send to the Temporal server inline out of the workflow history by
-// offloading them to Amazon S3.
+// offloading them to object storage. Amazon S3 and Google Cloud Storage (GCS)
+// are supported.
 //
-// The three pieces fit together in one direction: S3Config describes the bucket
-// and how to reach it, ExternalConfigS3Factory turns that into an
-// ExternalConfigFactory which builds the s3driver storage driver when it is
-// called, and ExternalConfig pairs that factory with the settings that apply
-// whatever the backend. Pass the ExternalConfig to WithExternalStorageFactory to
-// attach it to a connection.
+// The pieces fit together in one direction: a backend config (S3Config or
+// GCSConfig) describes the bucket and how to reach it, the matching factory
+// (ExternalConfigS3Factory or ExternalConfigGCSFactory) turns that into an
+// ExternalConfigFactory which builds the s3driver or gcsdriver storage driver
+// when it is called, and ExternalConfig pairs that factory with the settings
+// that apply whatever the backend. Pass the ExternalConfig to
+// WithExternalStorageFactory to attach it to a connection.
 //
-// Bucket and Region are the only fields most deployments set. The credential
-// fields are optional: when AccessKeyID and SecretAccessKey are empty the AWS
-// SDK resolves credentials through its default chain, so an application running
-// under an instance or workload identity needs none of them, and SessionToken
-// may only be set alongside both of the others. Endpoint and UsePathStyle are
-// for S3-compatible storage rather than S3 itself, and DriverName and
-// MaxPayloadSize override the s3driver defaults.
+// For S3, Bucket and Region are the only fields most deployments set. The
+// credential fields are optional: when AccessKeyID and SecretAccessKey are
+// empty the AWS SDK resolves credentials through its default chain, so an
+// application running under an instance or workload identity needs none of
+// them, and SessionToken may only be set alongside both of the others.
+// Endpoint and UsePathStyle are for S3-compatible storage rather than S3
+// itself, and DriverName and MaxPayloadSize override the s3driver defaults.
+//
+// For GCS, Bucket is the only field most deployments set. Credentials are
+// resolved through Application Default Credentials, so an application running
+// under workload identity or with GOOGLE_APPLICATION_CREDENTIALS set needs
+// nothing else. DriverName and MaxPayloadSize override the gcsdriver defaults.
 
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"time"
 
+	"cloud.google.com/go/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"go.temporal.io/sdk/contrib/aws/s3driver"
 	"go.temporal.io/sdk/contrib/aws/s3driver/awssdkv2"
+	"go.temporal.io/sdk/contrib/gcp/gcsdriver"
+	"go.temporal.io/sdk/contrib/gcp/gcsdriver/gcssdk"
 	"go.temporal.io/sdk/converter"
+	"google.golang.org/api/option"
 )
+
+const externalStorageConnectionTimeout = 10 * time.Second
 
 type ExternalConfigFactory func() ([]converter.StorageDriver, error)
 
@@ -106,7 +120,7 @@ func ExternalConfigS3Factory(ctx context.Context, cfg *S3Config) ExternalConfigF
 			o.UsePathStyle = cfg.UsePathStyle
 		})
 
-		validationCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		validationCtx, cancel := context.WithTimeout(ctx, externalStorageConnectionTimeout)
 		defer cancel()
 
 		if _, err := client.HeadBucket(validationCtx, &s3.HeadBucketInput{
@@ -131,4 +145,91 @@ func ExternalConfigS3Factory(ctx context.Context, cfg *S3Config) ExternalConfigF
 
 		return []converter.StorageDriver{driver}, nil
 	}
+}
+
+type GCSConfig struct {
+	Bucket string
+
+	// These are all optional - ignored if empty
+	DriverName     string
+	MaxPayloadSize int
+
+	// Endpoint overrides the GCS base URL, for example http://localhost:4443.
+	Endpoint string
+
+	// CredentialsFile is the path to a service-account JSON file.
+	// If empty, the SDK uses Application Default Credentials when authentication is enabled.
+	CredentialsFile string
+
+	// NoAuthentication disables authentication, for example when using a local emulator.
+	NoAuthentication bool
+}
+
+func ExternalConfigGCSFactory(ctx context.Context, cfg *GCSConfig) ExternalConfigFactory {
+	return func() ([]converter.StorageDriver, error) {
+		if cfg == nil {
+			return nil, fmt.Errorf("gcsfactory: config missing as second argument")
+		}
+		if cfg.Bucket == "" {
+			return nil, fmt.Errorf("gcsfactory: Bucket is required")
+		}
+
+		clientOpts := []option.ClientOption{storage.WithJSONReads()}
+		if cfg.Endpoint != "" {
+			endpoint, err := gcsEndpoint(cfg.Endpoint)
+			if err != nil {
+				return nil, fmt.Errorf("gcsfactory: invalid Endpoint: %w", err)
+			}
+			clientOpts = append(clientOpts, option.WithEndpoint(endpoint))
+		}
+
+		if c := cfg.CredentialsFile; c != "" {
+			clientOpts = append(clientOpts, option.WithAuthCredentialsFile(option.ServiceAccount, c))
+		}
+
+		if cfg.NoAuthentication {
+			clientOpts = append(clientOpts, option.WithoutAuthentication())
+		}
+
+		gcsClient, err := storage.NewClient(ctx, clientOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("create GCS client: %w", err)
+		}
+
+		validationCtx, cancel := context.WithTimeout(ctx, externalStorageConnectionTimeout)
+		defer cancel()
+
+		if _, err := gcsClient.Bucket(cfg.Bucket).Attrs(validationCtx); err != nil {
+			return nil, fmt.Errorf("validate external storage bucket %q: %w", cfg.Bucket, err)
+		}
+
+		driver, err := gcsdriver.NewDriver(gcsdriver.Options{
+			Client:         gcssdk.NewClient(gcsClient),
+			Bucket:         gcsdriver.StaticBucket(cfg.Bucket),
+			DriverName:     cfg.DriverName, // Defaults to "gcp.gcsdriver"
+			MaxPayloadSize: cfg.MaxPayloadSize,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create GCS storage driver: %w", err)
+		}
+
+		return []converter.StorageDriver{driver}, nil
+	}
+}
+
+func gcsEndpoint(endpoint string) (string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", fmt.Errorf("expected an absolute HTTP or HTTPS URL")
+	}
+	if (u.Path != "" && u.Path != "/") || u.User != nil ||
+		u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("expected a base URL without a path, credentials, query or fragment")
+	}
+
+	u.Path = "/storage/v1/"
+	return u.String(), nil
 }
