@@ -14,6 +14,11 @@
       "version": "1.0.0",
       "resolved": "ghcr.io/mrsimonemms/devcontainers/air@sha256:049fd008b735ea508cb58f99d77e2a8918ad6c28792a9bbbf06813a498502782",
       "integrity": "sha256:049fd008b735ea508cb58f99d77e2a8918ad6c28792a9bbbf06813a498502782"
+    },
+    "ghcr.io/mrsimonemms/devcontainers/floci:1": {
+      "version": "1.1.0",
+      "resolved": "ghcr.io/mrsimonemms/devcontainers/floci@sha256:ae14d9874d233cf40a6ae16967ad1967ec775c17dcbcdd6870a130d53eecd1ad",
+      "integrity": "sha256:ae14d9874d233cf40a6ae16967ad1967ec775c17dcbcdd6870a130d53eecd1ad"
     }
   }
 }

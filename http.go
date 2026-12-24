@@ -387,7 +387,7 @@ func (h *HTTPActivity) validateHeaders(headers http.Header) error {
 }
 
 func (h *HTTPActivity) validateURL(req *http.Request) error {
-	if (req.URL.Scheme != "http" && req.URL.Scheme != "https") ||
+	if (req.URL.Scheme != urlSchemeHTTP && req.URL.Scheme != urlSchemeHTTPS) ||
 		req.URL.Hostname() == "" ||
 		req.URL.Opaque != "" {
 		return temporalSDK.NewNonRetryableApplicationError(
