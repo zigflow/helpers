@@ -14,6 +14,8 @@ holding the pieces that tend to be rewritten in every service.
 * [Authentication](#authentication)
 * [Interceptors and context propagators](#interceptors-and-context-propagators)
 * [External storage](#external-storage)
+  * [Amazon S3](#amazon-s3)
+  * [Google Cloud Storage](#google-cloud-storage)
 * [Environment configuration](#environment-configuration)
 * [Cobra/Viper integration](#cobraviper-integration)
 * [Health checks](#health-checks)
@@ -165,10 +167,28 @@ injected at one end is not extracted at the other.
 
 ## External storage
 
-Payloads too large to send to the Temporal server inline can be offloaded to
-external storage, leaving only a reference in the workflow history.
-`ExternalConfigS3Factory` builds an S3-backed storage driver, and
-`WithExternalStorageFactory` attaches it to a connection:
+Temporal can offload large payloads to object storage. Workflow history holds a
+reference to each offloaded payload, and the SDK retrieves the payload when it
+needs to decode it. External storage is experimental, following the status of
+the underlying Temporal SDK feature.
+
+Use `WithExternalStorageFactory` to attach a storage driver to a connection.
+The factory runs when `NewConnection` applies the option. Both factories below
+check the configured bucket with a 10-second timeout and return an error from
+`NewConnection` if the check fails. `ExternalConfig.Factory` is required.
+
+The other `ExternalConfig` settings apply to either backend:
+
+* `PayloadSizeThreshold` sets the serialized payload size, in bytes, at or above
+  which the SDK considers offloading. Zero uses the SDK default of 256 KiB.
+* `StorageDriverSelector` chooses a driver for each eligible payload or leaves
+  the payload inline. If the selector is nil, the SDK uses the first
+  registered driver.
+
+### Amazon S3
+
+`ExternalConfigS3Factory` builds an S3-backed driver. Most deployments only
+need to set `Bucket` and `Region`.
 
 ```go
 c, err := temporal.NewConnection(
@@ -182,42 +202,51 @@ c, err := temporal.NewConnection(
 )
 ```
 
-The factory runs when the option is applied rather than when it is built, so
-an AWS configuration that cannot be loaded is reported as an error from
-`NewConnection`. An `ExternalConfig` without a `Factory` is an error too.
-
-`Bucket` and `Region` are the only `S3Config` fields most deployments need.
-The rest are optional, and only matter for credentials the AWS SDK cannot
-resolve on its own, for S3-compatible storage, or to override a driver
-default:
-
 * `AccessKeyID` and `SecretAccessKey` set static credentials. Leave both empty
-  to use the AWS default credential chain, which covers the environment,
-  shared configuration files, and instance or workload identity.
-* `SessionToken` accompanies temporary credentials. It may only be set
-  alongside both `AccessKeyID` and `SecretAccessKey`; on its own, or with only
-  one of them, it is reported as an error.
-* `Endpoint` points at an S3-compatible service such as MinIO or LocalStack.
-  An empty endpoint uses whichever AWS endpoint the SDK resolves for the
-  region.
-* `UsePathStyle` addresses the bucket in the request path rather than in the
-  hostname, which S3-compatible services usually require.
-* `DriverName` names the driver, defaulting to `aws.s3driver`. Every driver
-  attached to a client needs a unique name, so this is only needed when more
-  than one is registered.
-* `MaxPayloadSize` is the largest payload the driver accepts, defaulting to
-  50 MiB. Anything above it is reported as an error rather than stored.
+  to use the AWS SDK's default credential chain, which includes environment
+  variables, shared configuration files, and instance or workload identity.
+* `SessionToken` accompanies temporary credentials and requires both
+  `AccessKeyID` and `SecretAccessKey`.
+* `Endpoint` overrides the S3 endpoint for services such as MinIO or LocalStack.
+  When empty, the AWS SDK resolves the endpoint for the configured region.
+* `UsePathStyle` puts the bucket in the request path, as some S3-compatible
+  services require.
+* `DriverName` defaults to `aws.s3driver`. Each driver registered on a client
+  must have a unique name.
+* `MaxPayloadSize` defaults to 50 MiB. The driver rejects larger payloads.
 
-`ExternalConfig` carries the settings that apply whatever the backend:
+### Google Cloud Storage
 
-* `PayloadSizeThreshold` is the serialized payload size, in bytes, at which a
-  payload is offloaded instead of being sent inline. Zero uses the SDK default
-  of 256 KiB.
-* `StorageDriverSelector` routes each payload to a particular driver, or
-  leaves it inline. When it is nil, the first driver stores every payload over
-  the threshold.
+`ExternalConfigGCSFactory` builds a Google Cloud Storage (GCS) driver. Most
+deployments only need to set `Bucket`. The Google SDK uses Application Default
+Credentials, which can come from workload identity or a file configured
+through `GOOGLE_APPLICATION_CREDENTIALS`.
 
-This is experimental, following the status of the underlying SDK support.
+```go
+c, err := temporal.NewConnection(
+    temporal.WithExternalStorageFactory(temporal.ExternalConfig{
+        PayloadSizeThreshold: 1024 * 1024,
+        Factory: temporal.ExternalConfigGCSFactory(ctx, &temporal.GCSConfig{
+            Bucket: "my-payload-bucket",
+        }),
+    }),
+)
+```
+
+The startup bucket check requires `storage.buckets.get`. The driver also needs
+`storage.objects.get` to retrieve payloads and check for existing objects, and
+`storage.objects.create` to store payloads. The factory creates a GCS client
+for the lifetime of the process.
+
+* `Endpoint` overrides the GCS base URL. Authenticated endpoints require HTTPS.
+  To use `http://localhost:4443` for a local emulator, set `NoAuthentication` to
+  `true`.
+* `NoAuthentication` disables authentication. Set it to `true` alongside
+  `Endpoint` when using an unauthenticated local emulator.
+* `CredentialsFile` specifies a service-account JSON file.
+* `DriverName` defaults to `gcp.gcsdriver`. Each driver registered on a client
+  must have a unique name.
+* `MaxPayloadSize` defaults to 50 MiB. The driver rejects larger payloads.
 
 ## Environment configuration
 
