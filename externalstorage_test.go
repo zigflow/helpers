@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsouza/fake-gcs-server/fakestorage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
@@ -539,4 +540,54 @@ func TestExternalConfigS3FactoryBucketValidation(t *testing.T) {
 			assert.ErrorContains(t, err, fmt.Sprintf("StatusCode: %d", test.status))
 		})
 	}
+}
+
+func TestExternalConfigGCSFactoryRoundTrip(t *testing.T) {
+	// Exercise the factory's endpoint and auth options independently of the
+	// developer's environment. The credentials file deliberately doesn't exist.
+	t.Setenv("STORAGE_EMULATOR_HOST", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "credentials.json"))
+
+	server, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		Scheme: "http",
+	})
+	require.NoError(t, err)
+	t.Cleanup(server.Stop)
+
+	server.CreateBucketWithOpts(fakestorage.CreateBucketOpts{Name: testBucket})
+
+	drivers, err := ExternalConfigGCSFactory(t.Context(), &GCSConfig{
+		Bucket:           testBucket,
+		Endpoint:         server.URL(),
+		NoAuthentication: true,
+	})()
+	require.NoError(t, err)
+	require.Len(t, drivers, 1)
+	require.NotNil(t, drivers[0])
+
+	ctx, cancel := context.WithTimeout(t.Context(), storeTimeout)
+	defer cancel()
+
+	payload := &commonpb.Payload{
+		Metadata: map[string][]byte{"encoding": []byte("binary/plain")},
+		Data:     []byte("hello from the GCS factory"),
+	}
+
+	claims, err := drivers[0].Store(
+		converter.StorageDriverStoreContext{Context: ctx},
+		[]*commonpb.Payload{payload},
+	)
+	require.NoError(t, err)
+	require.Len(t, claims, 1)
+
+	restored, err := drivers[0].Retrieve(
+		converter.StorageDriverRetrieveContext{Context: ctx},
+		claims,
+	)
+	require.NoError(t, err)
+	require.Len(t, restored, 1)
+	require.NotNil(t, restored[0])
+
+	assert.Equal(t, payload.GetData(), restored[0].GetData())
+	assert.Equal(t, payload.GetMetadata(), restored[0].GetMetadata())
 }
