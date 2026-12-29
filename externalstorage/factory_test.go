@@ -17,10 +17,12 @@
 package externalstorage
 
 import (
+	"path/filepath"
 	"testing"
 
 	commonpb "go.temporal.io/api/common/v1"
 
+	"github.com/fsouza/fake-gcs-server/fakestorage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	temporal "github.com/zigflow/helpers"
@@ -89,13 +91,18 @@ func TestParseStorageType(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "unknown type is rejected",
-			input:   "gcs",
+			name:    "surrounding whitespace is not trimmed",
+			input:   " s3",
 			wantErr: true,
 		},
 		{
-			name:    "surrounding whitespace is not trimmed",
-			input:   " s3",
+			name:  "gcs is recognised",
+			input: "gcs",
+			want:  StorageTypeGCS,
+		},
+		{
+			name:    "unknown type is rejected",
+			input:   "azure",
 			wantErr: true,
 		},
 	}
@@ -180,9 +187,9 @@ func TestNewStorageTypeS3MissingS3Config(t *testing.T) {
 }
 
 func TestNewInvalidStorageType(t *testing.T) {
-	cfg, err := New(t.Context(), StorageType("gcs"), &Config{})
+	cfg, err := New(t.Context(), StorageType("azure"), &Config{})
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "invalid storage type: gcs")
+	assert.ErrorContains(t, err, "invalid storage type: azure")
 	assert.Nil(t, cfg)
 }
 
@@ -209,4 +216,47 @@ func TestNewDoesNotInvokeFactoryEagerly(t *testing.T) {
 			require.NotNil(t, cfg.Factory)
 		})
 	}
+}
+
+func TestNewStorageTypeGCS(t *testing.T) {
+	t.Setenv("STORAGE_EMULATOR_HOST", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "credentials.json"))
+
+	server, err := fakestorage.NewServerWithOptions(fakestorage.Options{
+		Scheme: "http",
+	})
+	require.NoError(t, err)
+	t.Cleanup(server.Stop)
+
+	server.CreateBucketWithOpts(fakestorage.CreateBucketOpts{Name: testBucket})
+
+	cfg, err := New(t.Context(), StorageTypeGCS, &Config{
+		PayloadSizeThreshold: 1,
+		GCSConfig: &temporal.GCSConfig{
+			Bucket:           testBucket,
+			Endpoint:         server.URL(),
+			NoAuthentication: true,
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.NotNil(t, cfg.Factory)
+	assert.Equal(t, 1, cfg.PayloadSizeThreshold)
+
+	drivers, err := cfg.Factory()
+	require.NoError(t, err)
+	require.Len(t, drivers, 1, "expected exactly one GCS storage driver")
+	assert.NotNil(t, drivers[0])
+}
+
+func TestNewStorageTypeGCSMissingGCSConfig(t *testing.T) {
+	cfg, err := New(t.Context(), StorageTypeGCS, &Config{})
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	require.NotNil(t, cfg.Factory)
+
+	drivers, err := cfg.Factory()
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "config missing")
+	assert.Nil(t, drivers)
 }

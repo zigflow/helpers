@@ -29,17 +29,20 @@ type StorageType string
 const (
 	StorageTypeNone StorageType = ""
 	StorageTypeS3   StorageType = "s3"
+	StorageTypeGCS  StorageType = "gcs"
 )
 
 var storages = map[StorageType]struct{}{
 	StorageTypeNone: {},
 	StorageTypeS3:   {},
+	StorageTypeGCS:  {},
 }
 
 type Config struct {
 	PayloadSizeThreshold  int
 	StorageDriverSelector converter.StorageDriverSelector
 	S3Config              *temporal.S3Config
+	GCSConfig             *temporal.GCSConfig
 }
 
 func newNoopFactory() temporal.ExternalConfigFactory {
@@ -56,10 +59,11 @@ func ParseStorageType(t string) (StorageType, error) {
 	}
 
 	return "", fmt.Errorf(
-		"invalid external storage type %q (must be %q or %q)",
+		"invalid external storage type %q (must be %q, %q or %q)",
 		t,
 		StorageTypeNone,
 		StorageTypeS3,
+		StorageTypeGCS,
 	)
 }
 
@@ -74,6 +78,8 @@ func New(ctx context.Context, t StorageType, config *Config) (*temporal.External
 		factory = newNoopFactory()
 	case StorageTypeS3:
 		factory = temporal.ExternalConfigS3Factory(ctx, config.S3Config)
+	case StorageTypeGCS:
+		factory = temporal.ExternalConfigGCSFactory(ctx, config.GCSConfig)
 	default:
 		return nil, fmt.Errorf("invalid storage type: %s", t)
 	}
