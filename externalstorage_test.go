@@ -22,7 +22,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +29,7 @@ import (
 	"github.com/fsouza/fake-gcs-server/fakestorage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zigflow/helpers/internal/testutil"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/sdk/converter"
 )
@@ -63,89 +63,15 @@ const (
 // storeTimeout bounds payload uploads independently of factory validation.
 const storeTimeout = 15 * time.Second
 
-// isolateAWSEnv stops the AWS SDK picking up any real configuration belonging to
-// the machine running the tests: no shared config or credentials files, no
-// ambient credentials, region or endpoint, and no calls out to the EC2 instance
-// metadata service. It supplies dummy credentials and a local S3 endpoint for
-// factory validation. Tests using this must not call t.Parallel.
+// isolateAWSEnv supplies the root S3 tests with dummy credentials and a local
+// default endpoint for bucket validation.
 func isolateAWSEnv(t *testing.T) {
 	t.Helper()
 
-	for _, key := range []string{
-		"AWS_PROFILE",
-		"AWS_ACCESS_KEY_ID",
-		"AWS_SECRET_ACCESS_KEY",
-		"AWS_SESSION_TOKEN",
-		"AWS_REGION",
-		"AWS_DEFAULT_REGION",
-		"AWS_ENDPOINT_URL",
-		"AWS_ENDPOINT_URL_S3",
-	} {
-		t.Setenv(key, "")
-	}
-
-	// Paths that deliberately do not exist, so the shared config lookup finds
-	// nothing rather than reading the developer's ~/.aws.
-	dir := t.TempDir()
-	t.Setenv("AWS_CONFIG_FILE", filepath.Join(dir, "config"))
-	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(dir, "credentials"))
-	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	testutil.IsolateAWSEnv(t)
 	t.Setenv("AWS_ACCESS_KEY_ID", "environment-access-key")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "environment-secret-key")
-	t.Setenv("AWS_ENDPOINT_URL_S3", newFakeS3(t).URL)
-}
-
-// fakeS3 stands in for S3 on the loopback interface. It records every request it
-// receives. Bucket HEAD requests succeed for factory validation; object HEAD
-// requests report missing objects so the driver follows them with a successful PUT.
-type fakeS3 struct {
-	*httptest.Server
-
-	mu       sync.Mutex
-	requests []*http.Request
-}
-
-func newFakeS3(t *testing.T) *fakeS3 {
-	t.Helper()
-
-	f := &fakeS3{}
-	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		f.requests = append(f.requests, r.Clone(context.Background()))
-		f.mu.Unlock()
-
-		if r.Method == http.MethodHead &&
-			r.URL.Path != "/"+testBucket &&
-			r.URL.Path != "/"+testBucket+"/" {
-			w.WriteHeader(http.StatusNotFound)
-
-			return
-		}
-
-		w.WriteHeader(http.StatusOK)
-	}))
-	t.Cleanup(f.Close)
-
-	return f
-}
-
-// received returns the requests handled so far, in the order they arrived.
-func (f *fakeS3) received() []*http.Request {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return append([]*http.Request(nil), f.requests...)
-}
-
-// firstRequest returns the first request the server handled, failing the test if
-// the driver never called it.
-func (f *fakeS3) firstRequest(t *testing.T) *http.Request {
-	t.Helper()
-
-	requests := f.received()
-	require.NotEmpty(t, requests, "expected the driver to send a request to the fake S3 server")
-
-	return requests[0]
+	t.Setenv("AWS_ENDPOINT_URL_S3", testutil.NewFakeS3(t, testBucket).URL)
 }
 
 // callFactory invokes the ExternalConfigFactory returned by
@@ -298,14 +224,14 @@ func TestExternalConfigS3FactoryStaticCredentials(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			isolateAWSEnv(t)
 
-			server := newFakeS3(t)
+			server := testutil.NewFakeS3(t, testBucket)
 
 			cfg := credentialsConfig(server.URL)
 			cfg.SessionToken = test.sessionToken
 
 			require.NoError(t, storePayload(t, mustCallFactory(t, cfg), 128))
 
-			req := server.firstRequest(t)
+			req := server.FirstRequest(t)
 
 			assert.Contains(t, req.Header.Get("Authorization"), "Credential="+testAccessKeyID+"/")
 			assert.Equal(t, test.sessionToken, req.Header.Get("X-Amz-Security-Token"))
@@ -370,7 +296,7 @@ func TestExternalConfigS3FactoryMaxPayloadSize(t *testing.T) {
 	t.Run("a zero maximum falls back to the s3driver default", func(t *testing.T) {
 		isolateAWSEnv(t)
 
-		server := newFakeS3(t)
+		server := testutil.NewFakeS3(t, testBucket)
 
 		cfg := credentialsConfig(server.URL)
 		cfg.MaxPayloadSize = 0
@@ -379,7 +305,7 @@ func TestExternalConfigS3FactoryMaxPayloadSize(t *testing.T) {
 		// so zero cannot have been forwarded as the limit. The exact 50 MiB
 		// default is not probed because doing so would need a payload that size.
 		assert.NoError(t, storePayload(t, mustCallFactory(t, cfg), maxPayloadSize*64))
-		assert.NotEmpty(t, server.received())
+		assert.NotEmpty(t, server.Received())
 	})
 
 	t.Run("an invalid maximum is reported", func(t *testing.T) {
@@ -400,11 +326,11 @@ func TestExternalConfigS3FactoryEndpoint(t *testing.T) {
 	t.Run("a supplied endpoint is where the requests go", func(t *testing.T) {
 		isolateAWSEnv(t)
 
-		server := newFakeS3(t)
+		server := testutil.NewFakeS3(t, testBucket)
 
 		require.NoError(t, storePayload(t, mustCallFactory(t, credentialsConfig(server.URL)), 128))
 
-		req := server.firstRequest(t)
+		req := server.FirstRequest(t)
 
 		assert.Equal(t, http.MethodHead, req.Method)
 		assert.Contains(t, req.URL.Path, testBucket)
@@ -417,13 +343,13 @@ func TestExternalConfigS3FactoryEndpoint(t *testing.T) {
 	t.Run("an empty endpoint leaves the resolved endpoint alone", func(t *testing.T) {
 		isolateAWSEnv(t)
 
-		server := newFakeS3(t)
+		server := testutil.NewFakeS3(t, testBucket)
 		t.Setenv("AWS_ENDPOINT_URL_S3", server.URL)
 
 		cfg := credentialsConfig("")
 
 		require.NoError(t, storePayload(t, mustCallFactory(t, cfg), 128))
-		assert.NotEmpty(t, server.received())
+		assert.NotEmpty(t, server.Received())
 	})
 }
 
@@ -491,14 +417,14 @@ func TestExternalConfigS3FactoryRegion(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			isolateAWSEnv(t)
 
-			server := newFakeS3(t)
+			server := testutil.NewFakeS3(t, testBucket)
 
 			cfg := credentialsConfig(server.URL)
 			cfg.Region = test.region
 
 			require.NoError(t, storePayload(t, mustCallFactory(t, cfg), 128))
 
-			auth := server.firstRequest(t).Header.Get("Authorization")
+			auth := server.FirstRequest(t).Header.Get("Authorization")
 
 			assert.Contains(t, auth, "/"+test.region+"/s3/aws4_request")
 		})
